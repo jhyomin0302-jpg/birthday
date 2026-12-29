@@ -90,6 +90,8 @@ fieldset { border: 0; padding: 0; margin: 0 0 24px; }
 .words { position: absolute; left: 0; right: 0; margin: auto; max-width: 440px; padding: 0 24px; text-align: center; transition: opacity .8s; }
 .words.low { bottom: max(26px, 3.5%); }
 .words.low h1 { font-size: 25px; }
+.words.low #mic { margin-top: 10px; min-height: 46px; padding: 6px 22px; }
+#mic[hidden] { display: none; }
 .words.low p { margin: 0; color: #f0d9c8; }
 .words.mid { top: 46%; opacity: 0; }
 .words.mid h1 { font-size: 32px; }
@@ -97,7 +99,12 @@ fieldset { border: 0; padding: 0; margin: 0 0 24px; }
 .sound .mute { display: none; }
 .sound[aria-pressed=false] { color: #cbbfcf; }
 .sound[aria-pressed=false] .mute { display: block; }
-@media (max-height: 700px) { .words.low h1 { font-size: 21px; margin-bottom: 8px; } }
+@media (max-height: 700px) {
+  .words.low { bottom: 14px; }
+  .words.low h1 { font-size: 20px; margin-bottom: 4px; }
+  .words.low p { font-size: 15px; line-height: 1.5; }
+  .words.low #mic { margin-top: 6px; min-height: 44px; }
+}
 .fireworks { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .hide { opacity: 0 !important; pointer-events: none; }
 .letter { position: absolute; left: 0; right: 0; top: 23%; bottom: 25%; margin: auto; max-width: 440px; padding: 18px 34px 28px; overflow-y: auto; opacity: 0; transition: opacity 2.2s;
@@ -609,6 +616,55 @@ function done(data) {
   focusTitle();
 }
 
+const inKakao = /KAKAOTALK/i.test(navigator.userAgent);
+const openOutside = () => location.href = "kakaotalk://web/openExternal?url=" + encodeURIComponent(location.href);
+
+// ----- 입으로 불어서 촛불 끄기 -----
+// 마이크 소리는 바람인지 알아보는 데만 쓰고, 녹음하거나 보내지 않아요
+const BLOW_SECONDS = .4; // 이만큼 이어서 불어야 꺼져요
+const canListen = () => window.isSecureContext && !!navigator.mediaDevices?.getUserMedia && !!music.ctx;
+function audioMode(type) { if (navigator.audioSession) navigator.audioSession.type = type; }
+// onWind(세기 0~1): 불꽃을 흔들 때, onBlow: 충분히 불었을 때. 돌려주는 함수를 부르면 듣기를 멈춰요
+async function listenForBlow(onWind, onBlow) {
+  audioMode("play-and-record"); // 아이폰은 이 상태여야 마이크가 켜져요
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  } catch (error) { audioMode("playback"); throw error; }
+  const ctx = music.ctx, source = ctx.createMediaStreamSource(stream), meter = ctx.createAnalyser();
+  meter.fftSize = 2048; meter.smoothingTimeConstant = 0;
+  source.connect(meter);
+  const wave = new Float32Array(meter.fftSize), bins = new Float32Array(meter.frequencyBinCount);
+  const from = Math.ceil(150 / ctx.sampleRate * meter.fftSize), to = Math.floor(3000 / ctx.sampleRate * meter.fftSize);
+  let floor = .01, blown = 0, wind = 0, last = performance.now(), timer;
+  const stop = () => {
+    if (!timer) return;
+    clearInterval(timer); timer = null;
+    source.disconnect();
+    stream.getTracks().forEach(track => track.stop());
+    audioMode("playback");
+    onWind(0);
+  };
+  timer = setInterval(() => {
+    const now = performance.now(), dt = Math.min(.1, (now - last) / 1000);
+    last = now;
+    meter.getFloatTimeDomainData(wave);
+    meter.getFloatFrequencyData(bins);
+    const level = Math.sqrt(wave.reduce((sum, x) => sum + x * x, 0) / wave.length);
+    // 바람 소리는 여러 높이가 고르게 섞여 있고, 말소리나 음악은 몇 개의 높이에 몰려 있어요
+    let logs = 0, powers = 0;
+    for (let i = from; i < to; i++) { const power = 10 ** (Math.max(-140, bins[i]) / 10); logs += Math.log(power); powers += power; }
+    const even = Math.exp(logs / (to - from)) / (powers / (to - from));
+    const limit = Math.max(.045, floor * 4), windy = level > limit && even > .1;
+    if (!windy && level < limit) floor += (level - floor) * .05; // 주변 소음에 맞춰 기준 잡기
+    wind += ((windy ? Math.min(1, level / limit / 3 + .35) : 0) - wind) * .35;
+    blown = windy ? blown + dt : Math.max(0, blown - dt * 1.5);
+    onWind(wind);
+    if (blown >= BLOW_SECONDS) { stop(); onBlow(); }
+  }, 33);
+  return stop;
+}
+
 // ----- 3. 받는 사람이 보는 화면: 촛불 켜기 → 소원 → 별 → 편지 -----
 // back: 미리 보기일 때만 있는, 돌아가기 동작
 function view(data, back) {
@@ -640,7 +696,7 @@ function view(data, back) {
       <button class="blow" id="blow" aria-label="소원을 빌고 촛불 끄기" disabled></button>
     </div>
     <canvas class="fireworks" id="fireworks" aria-hidden="true"></canvas>
-    <div class="words low" id="low"><h1 id="title"></h1><p id="hint" role="status"></p><button class="btn main" id="light">촛불 켜기</button></div>
+    <div class="words low" id="low"><h1 id="title"></h1><p id="hint" role="status"></p><button class="btn main" id="light">촛불 켜기</button><button class="btn" id="mic" hidden>입으로 후~ 불기</button></div>
     <div class="words mid" id="mid"><h1 id="wish" role="status"></h1></div>
     <div class="letter" id="letter" tabindex="-1" inert><h1 id="name"></h1><p class="body" id="body"></p><p class="from" id="sender"></p></div>
     <button class="sound" id="sound" aria-label="배경음악"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/><path class="mute" d="M3 3l18 18"/></svg></button>
@@ -681,15 +737,52 @@ function view(data, back) {
     $("light").remove();
     $("title").textContent = "소원을 하나 빌어 보세요";
     $("hint").textContent = "마음속으로 빌고, 촛불을 눌러 꺼 주세요";
+    if (inKakao) $("mic").textContent = "크롬·사파리로 열고 후~ 불기";
+    if (inKakao || canListen()) $("mic").hidden = false;
     $("low").classList.remove("hide");
     $("blow").disabled = false;
     $("blow").focus({ preventScroll: true, focusVisible: false });
   };
 
-  $("blow").onclick = async () => {
+  let stopListening = null;
+  const quiet = () => { stopListening?.(); stopListening = null; };
+  $("mic").onclick = async () => {
+    if (inKakao) return openOutside(); // 자동으로 넘어가지 못했을 때
+    $("mic").disabled = true;
+    try {
+      const stop = await listenForBlow(wind => {
+        if (!root.isConnected) return quiet();
+        flames.forEach((f, i) => f.style.transform = wind > .02 ? `skewX(${(-26 * wind + Math.sin(performance.now() / 45 + i) * 9 * wind).toFixed(1)}deg) scale(${1 - wind * .15}, ${1 - wind * .42})` : "");
+      }, () => { stopListening = null; putOut(); });
+      if (!root.isConnected || $("blow").disabled) return stop(); // 허용 창이 떠 있는 사이 이미 끈 경우
+      stopListening = stop;
+      if (music.playing) music.fade(0, .3); // 음악 소리를 바람으로 착각하지 않게 잠시 끄기
+      $("mic").hidden = true;
+      $("hint").textContent = "휴대폰에 대고 후~ 불어 주세요 (녹음 안 해요)";
+    } catch {
+      if (!root.isConnected) return;
+      $("mic").hidden = true;
+      $("hint").textContent = "마이크를 쓸 수 없어요. 촛불을 눌러 꺼 주세요";
+    }
+  };
+  const onHide = () => {
+    if (!root.isConnected) return document.removeEventListener("visibilitychange", onHide);
+    if (!document.hidden || !stopListening) return;
+    quiet();
+    if (music.playing && music.on) music.fade(MUSIC_VOLUME, .5);
+    $("mic").hidden = $("mic").disabled = false;
+    $("hint").textContent = "마음속으로 빌고, 촛불을 눌러 꺼 주세요";
+  };
+  document.addEventListener("visibilitychange", onHide);
+
+  $("blow").onclick = () => putOut();
+  const putOut = async () => {
+    if ($("blow").disabled) return;
     $("blow").disabled = true;
+    quiet();
+    if (music.playing && music.on) music.fade(MUSIC_VOLUME, 1.5);
     $("low").classList.add("hide");
-    navigator.vibrate?.(35);
+    navigator.vibrate?.([220, 60, 130, 60, 70]); // 후~ 하고 점점 약해지는 진동 (안드로이드만)
     flames.forEach(f => f.classList.remove("on"));
     smokes.forEach(p => p.classList.add("go"));
     brightness(0);
@@ -784,6 +877,10 @@ function open() {
 }
 addEventListener("popstate", open);
 open();
+
+// 카카오톡 안에서 열리면 크롬이나 사파리 같은 기본 브라우저로 넘기기 (카카오톡 안에서는 마이크가 막혀요)
+// 넘어가지 못해도 이 화면은 그대로 쓸 수 있어요
+if (inKakao && location.protocol === "https:") addEventListener("load", () => setTimeout(openOutside, 100));
 </script>
 </body>
 </html>
